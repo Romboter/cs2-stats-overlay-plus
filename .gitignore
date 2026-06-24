@@ -4,6 +4,8 @@ node_modules/
 # Local tooling + machine-specific state
 .claude/
 .cs2-snapshot/
+.understand-anything/
+CLAUDE.md
 
 # Secrets — NEVER commit
 .env
@@ -62,3 +64,6 @@ coverage/
 # Temp
 tmp/
 *.tmp
+
+# Local-only docs/context
+/docs/
