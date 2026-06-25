@@ -692,7 +692,7 @@ function startGSI() {
   })(),
   getLobbyTeams,
   // Raw (un-merged, un-cached) coplay snapshot — match-detector.js needs the
-  // real per-player coplayTime values for exact-9 clustering, which the
+  // real per-player coplayTime values for opponent detection, which the
   // friends-merged 10s-cached getCoplayPlayers() above doesn't reliably keep.
   // Sourced from steam-client.js (steam-worker.js computes it uncapped),
   // not a direct getRecentPlayers() call — that API moved into the worker.

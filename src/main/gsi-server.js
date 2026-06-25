@@ -48,8 +48,7 @@ const READY_DEBOUNCE_SLOW_MS = 1000;
 // Throttle live-stats emissions so the renderer doesn't thrash at 10Hz.
 const LIVE_EMIT_MIN_MS = 500;
 
-// How often to pull a fresh coplay snapshot for exact-9 roster clustering
-// (match-detector.js) while a competitive match candidate is active.
+// Coplay poll interval for opponent detection while a match candidate is active.
 const COPLAY_POLL_MS = 5000;
 
 // Diagnostic log throttles
@@ -146,8 +145,18 @@ function createGSIServer(onPlayersReady, getCoplayPlayers, onReset, onLiveStats,
   // collectedIds/playerTeams logic above in that case.
   let matchCandidate = null;
   let lastCoplayPollMs = 0;
-  let rosterFinalizedSignaled = false;
+  let lastKnownIdsCount = 0;
   let lastConfidenceLog = null;
+
+  // Steam's lobby tears down the moment the match server connects — gone by
+  // the time isCompetitiveMatchGsi() first fires, so a fresh getLobbyTeams()
+  // call at candidate-creation time always reads empty. Cache the last
+  // non-empty read instead; it's still accurate (matchmaking partied you
+  // with these exact people) and survives past the lobby's teardown.
+  // Deliberately NOT cleared by doReset() — map-change is exactly the
+  // transition we need this to survive, and it naturally gets overwritten
+  // once the next queue/lobby forms.
+  let lastKnownLobbyMembers = [];
 
   // Single reset entry — map change, menu exit, manual reset, same-map
   // rematch all funnel through here so per-match state can never leak
@@ -165,7 +174,7 @@ function createGSIServer(onPlayersReady, getCoplayPlayers, onReset, onLiveStats,
     if (fetchTimeout) { clearTimeout(fetchTimeout); fetchTimeout = null; }
     matchCandidate = null;
     lastCoplayPollMs = 0;
-    rosterFinalizedSignaled = false;
+    lastKnownIdsCount = 0;
     lastConfidenceLog = null;
     totalDamage = 0;
     lastRoundDmg = 0;
@@ -396,6 +405,16 @@ function createGSIServer(onPlayersReady, getCoplayPlayers, onReset, onLiveStats,
     const map = data.map?.name || null;
     const phase = data.map?.phase || null;
     const gameMode = data.map?.mode || null;
+
+    // Must run before the !map early-return below: the lobby is only alive
+    // while queueing/loading (data.map absent) and is gone by the time
+    // data.map appears — gating on map presence caused this to always cache
+    // empty.
+    try {
+      const lobby = getLobbyTeams ? getLobbyTeams() : null;
+      if (lobby?.members?.length) lastKnownLobbyMembers = lobby.members;
+    } catch {}
+
     if (handleTransitions(map, phase, gameMode) === 'stop') return;
 
     logTopLevelKeysThrottled(data);
@@ -404,13 +423,17 @@ function createGSIServer(onPlayersReady, getCoplayPlayers, onReset, onLiveStats,
 
     let matchRosterJustFinalized = false;
     if (!matchCandidate && matchDetector.isCompetitiveMatchGsi(data)) {
+      const knownTeammateIds = lastKnownLobbyMembers
+        .map(m => m.steamId)
+        .filter(id => id && id !== data.provider.steamid);
       matchCandidate = matchDetector.createMatchCandidate({
         mySteamId64: data.provider.steamid,
         map: data.map?.name ?? null,
         mode: data.map?.mode ?? null,
         detectedAtIso: new Date().toISOString(),
+        knownTeammateIds,
       });
-      console.log(`[MatchDetector] Candidate created for ${matchCandidate.map} (${matchCandidate.mode})`);
+      console.log(`[MatchDetector] Candidate created for ${matchCandidate.map} (${matchCandidate.mode}), ${knownTeammateIds.length} known lobby teammate(s)`);
     }
 
     if (matchCandidate) {
@@ -430,14 +453,15 @@ function createGSIServer(onPlayersReady, getCoplayPlayers, onReset, onLiveStats,
         }
       }
 
-      if (matchCandidate.rosterFinalized && !rosterFinalizedSignaled) {
-        rosterFinalizedSignaled = true;
+      const knownIdsCount = matchDetector.knownIds(matchCandidate).size;
+      if (knownIdsCount !== lastKnownIdsCount) {
+        lastKnownIdsCount = knownIdsCount;
         matchRosterJustFinalized = true;
       }
 
       if (matchCandidate.confidence !== lastConfidenceLog) {
         lastConfidenceLog = matchCandidate.confidence;
-        console.log(`[MatchDetector] confidence=${matchCandidate.confidence} roster=${matchCandidate.roster.length} local=${matchCandidate.localTeamSteamIds.size} opp=${matchCandidate.opponentSteamIds.size}`);
+        console.log(`[MatchDetector] confidence=${matchCandidate.confidence} local=${matchCandidate.localTeamSteamIds.size} opp=${matchCandidate.opponentSteamIds.size}`);
       }
 
       saveIfClosed(justClosed);
@@ -524,15 +548,16 @@ function createGSIServer(onPlayersReady, getCoplayPlayers, onReset, onLiveStats,
     // Debounced fan-out to the fetch pipeline. Fast path once we have most
     // of the roster so stats start loading; slow path otherwise so we can
     // still pick up the last straggler.
-    // Prefer match-detector's cached roster once finalized — in competitive
-    // matches collectedIds (built from allplayers) tops out at ~5 players
-    // (self + teammates only; CS2 never sends opponents in allplayers for
-    // comp), so without this the other 5 never get a stat fetch.
-    let idsForFetch = collectedIds;
-    if (matchCandidate?.rosterFinalized) {
-      idsForFetch = new Set(matchCandidate.roster.map(p => p.steamId64));
-      idsForFetch.add(matchCandidate.mySteamId64);
-    }
+    // Once match-detector has a candidate, its classification is authoritative
+    // and always wins — collectedIds' coplay-only fallback (below) rebuilds
+    // from getCoplayPlayers() every tick with NO relevance check to this
+    // match, padding up to MAX_PLAYERS with whatever stray history is in
+    // there. It reaches the 10-cap almost immediately, so a size comparison
+    // (`known.size > idsForFetch.size`) never lets the correct set win once
+    // collectedIds is full of irrelevant padding — a real teammate who's
+    // simply absent from getCoplayPlayers() (e.g. a friend Steam isn't
+    // reporting as "in CS2" to this client) gets silently replaced by junk.
+    let idsForFetch = matchCandidate ? matchDetector.knownIds(matchCandidate) : collectedIds;
 
     if ((rosterChanged || matchRosterJustFinalized) && idsForFetch.size >= 1) {
       if (fetchTimeout) clearTimeout(fetchTimeout);
